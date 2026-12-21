@@ -10,6 +10,10 @@ local walk_speed = 1.5
 local build_spec = {half_size = 2, wall_height = 3, door = "north"}
 local failed_build_sites = {}
 local rest_elapsed = nil
+local human_request_id = nil
+local last_task_notice = -30
+local planner_dispatch = false
+local manual_request_serial = 0
 local jump_origin = nil
 local jump_revision = nil
 local jump_observed_elapsed = 0
@@ -19,6 +23,11 @@ local last_path_failure_at = -10
 local ani_object = nil
 local move_token = 0
 local storage = minetest.get_mod_storage()
+local offspring_names = minetest.deserialize(storage:get_string("offspring_names") or "") or {}
+if type(offspring_names) ~= "table" then offspring_names = {} end
+local offspring_pending = false
+local offspring_pending_elapsed = 0.0
+local offspring_requester = nil
 local HUNGER_MAX = 20
 local SATURATION_MAX = 100
 local hunger = tonumber(storage:get_string("hunger")) or HUNGER_MAX
@@ -129,8 +138,10 @@ local RUNTIME_DIR = minetest.get_modpath(modname) .. "/runtime"
 -- even for trusted mods; trusted I/O below only reads the exchange files.
 local AI_COMMAND_PATH = RUNTIME_DIR .. "/command.json"
 local DEVELOPMENT_PATH = RUNTIME_DIR .. "/development.json"
+local OFFSPRING_PATH = RUNTIME_DIR .. "/offspring.json"
 local development_poll_elapsed = 0
 local ai_command_elapsed = 0.0
+local offspring_poll_elapsed = 0.0
 local AI_COMMAND_POLL_INTERVAL = 0.25
 local command_io = insecure_environment and insecure_environment.io
 local command_os = insecure_environment and insecure_environment.os
@@ -172,6 +183,7 @@ local function emit_world_event(kind, data)
     if not minetest.write_json then return end
     data = data or {}
     data.world_id = minetest.get_worldpath()
+    data.human_request_id = human_request_id
     if data.development_revision == nil then data.development_revision = development_revision end
     minetest.log("action", "[anima_event] " .. minetest.write_json({
         kind = kind,
@@ -1372,6 +1384,10 @@ local function run_building(dtime)
         if not build_site then
             build_cooldown = 5.0
             minetest.log("action", "[anima_bridge] Aya cannot find a safe building site yet")
+            if human_request_id and minetest.get_gametime() - last_task_notice >= 25 then
+                last_task_notice = minetest.get_gametime()
+                emit_world_event("task_blocked", {reason = "Не нахожу ровную свободную площадку для дома. Позови меня к более открытому месту."})
+            end
             return
         end
         build_plan = make_build_plan(build_site)
@@ -1384,6 +1400,9 @@ local function run_building(dtime)
             structure = build_spec,
         })
         emit_world_event("build_started", {site = build_site, plan = #build_plan})
+        if human_request_id then
+            emit_world_event("task_progress", {reason = "Выбрала место для дома. Теперь добываю древесину."})
+        end
         minetest.log("action", string.format(
             "[anima_bridge] Aya chose building site=(%d,%d,%d), plan=%d blocks",
             build_site.x, build_site.y, build_site.z, #build_plan))
@@ -1587,6 +1606,110 @@ minetest.register_entity(modname .. ":body", {
         })
     end,
 })
+
+minetest.register_entity(modname .. ":offspring", {
+    initial_properties = {
+        physical = true,
+        collide_with_objects = true,
+        collisionbox = {-0.3, 0, -0.3, 0.3, 1.77, 0.3},
+        selectionbox = {-0.32, 0, -0.22, 0.32, 1.77, 0.22, rotate = true},
+        stepheight = 0.626,
+        visual = "mesh",
+        mesh = "ani_character.b3d",
+        textures = {"ani_female.png"},
+        visual_size = {x = 1.0, y = 1.0},
+        static_save = true,
+    },
+    on_activate = function(self, staticdata)
+        local saved = staticdata and minetest.deserialize(staticdata) or nil
+        if type(saved) == "table" then
+            self.agent_name = saved.name
+            self.generation = saved.generation
+            self.parents = saved.parents or {}
+        end
+        self.object:set_acceleration({x = 0, y = JUMP_GRAVITY, z = 0})
+        self.object:set_animation({x = 0, y = 79}, 33, 0, true)
+        if self.agent_name then
+            self.object:set_nametag_attributes({
+                text = self.agent_name .. " | Gen " .. tostring(self.generation or 1),
+                color = "#f2b5d4",
+            })
+        end
+    end,
+    get_staticdata = function(self)
+        return minetest.serialize({
+            name = self.agent_name,
+            generation = self.generation,
+            parents = self.parents or {},
+        })
+    end,
+})
+
+local function poll_offspring()
+    if not command_io or not command_io.open then return end
+    local handle = command_io.open(OFFSPRING_PATH, "r")
+    if not handle then return end
+    local payload = handle:read("*a")
+    handle:close()
+    if command_os and command_os.remove then command_os.remove(OFFSPRING_PATH) end
+    if not payload or #payload > 16384 then return end
+    local ok, birth = pcall(minetest.parse_json, payload)
+    if not ok or type(birth) ~= "table" then return end
+
+    local name = tostring(birth.name or "")
+    local requester = birth.requester
+    if birth.status ~= "born" then
+        offspring_pending = false
+        offspring_pending_elapsed = 0.0
+        offspring_requester = nil
+        if requester then
+            minetest.chat_send_player(requester, birth.message or "Could not create the offspring.")
+        end
+        return
+    end
+    if not name:match("^[%w_-]+$") or not tonumber(birth.generation) then
+        offspring_pending = false
+        return
+    end
+
+    if not offspring_names[name] then
+        local base = ani_object and ani_object:get_pos() or birth.position
+        if not base or type(base) ~= "table" then
+            offspring_pending = false
+            offspring_pending_elapsed = 0.0
+            offspring_requester = nil
+            return
+        end
+        local pos = find_spawn_pos(base)
+        local child = minetest.add_entity(pos, modname .. ":offspring", minetest.serialize({
+            name = name,
+            generation = birth.generation,
+            parents = birth.parents or {},
+        }))
+        if not child then
+            offspring_pending = false
+            offspring_pending_elapsed = 0.0
+            offspring_requester = nil
+            if requester then minetest.chat_send_player(requester, "Could not create the offspring's body in the world.") end
+            return
+        end
+        offspring_names[name] = true
+        storage:set_string("offspring_names", minetest.serialize(offspring_names))
+        local sequence = tonumber(name:match("child%-(%d+)$")) or 0
+        storage:set_int("offspring_counter", math.max(storage:get_int("offspring_counter"), sequence))
+        minetest.log("action", string.format(
+            "[anima_bridge] offspring=%s generation=%s position=(%d,%d,%d)",
+            name, tostring(birth.generation), pos.x, pos.y, pos.z))
+    end
+    offspring_pending = false
+    offspring_pending_elapsed = 0.0
+    offspring_requester = nil
+    if requester then
+        minetest.chat_send_player(requester,
+            name .. " has appeared. Its genome and memory are stored separately.")
+    end
+end
+
 minetest.register_chatcommand("anima_spawn", {
     description = "Создать тело Ani рядом с игроком",
     func = function(name)
@@ -1618,6 +1741,30 @@ minetest.register_chatcommand("anima_spawn", {
         memory.remember("autonomy", {enabled = true, reason = "spawn"})
         minetest.log("action", string.format("[anima_bridge] body position=(%d, %d, %d)", pos.x, pos.y, pos.z))
         return true, "Тело Ani создано рядом с вами."
+    end,
+})
+minetest.register_chatcommand("anima_reproduce", {
+    description = "Create an offspring with an inherited genome",
+    func = function(name)
+        if not ani_object or not ani_object:get_pos() then
+            return false, "Spawn Aya first with /anima_spawn."
+        end
+        if offspring_pending then
+            return false, "An offspring request is already being processed."
+        end
+        local sequence = storage:get_int("offspring_counter") + 1
+        if sequence > 999 then return false, "This world has reached its offspring limit." end
+        local child_name = string.format("Aya-child-%03d", sequence)
+        offspring_pending = true
+        offspring_pending_elapsed = 0.0
+        offspring_requester = name
+        emit_world_event("reproduction_request", {
+            child_name = child_name,
+            requester = name,
+            position = ani_object:get_pos(),
+            mode = "asexual_inheritance",
+        })
+        return true, "Request accepted. The bridge will create and save a separate inherited genome."
     end,
 })
 minetest.register_chatcommand("anima_build", {
@@ -1837,29 +1984,66 @@ local function run_registered_ai_command(name, param)
     if not command or not command.func then
         return false, "command_unavailable"
     end
+    planner_dispatch = true
     local ok, message = command.func("singleplayer", param or "")
+    planner_dispatch = false
     return ok ~= false, message or "accepted"
 end
-local function emit_planner_result(action, success, result)
+local function emit_planner_result(action, success, result, command)
     emit_world_event("planner_command", {
         action = action,
         success = success,
         result = result,
+        command_id = command and command.command_id,
+        request_id = command and command.request_id,
     })
     minetest.log("action", string.format(
         "[anima_bridge] planner action=%s success=%s result=%s",
         action, tostring(success), tostring(result)))
+    if command and command.source == "human" then
+        minetest.chat_send_player(command.player or "singleplayer", "[Aya] " .. tostring(result))
+    end
 end
 local function apply_ai_command(command)
     if type(command) ~= "table" or type(command.action) ~= "string" then
         return
     end
     local action = command.action
+    local from_human = command.source == "human"
+    if action == "status" then
+        local ok, message = run_registered_ai_command("anima_status", "")
+        emit_planner_result(action, ok, message, command)
+        return
+    end
+    if not ani_object or not ani_object:get_pos() then
+        emit_planner_result(action, false, "Сначала вызови меня: /anima_spawn", command)
+        return
+    end
+    local allowed = {socialize=true, explore=true, seek_food=true, build=true, rest=true, move_to=true, stop=true}
+    if not allowed[action] then
+        emit_planner_result(action, false, "Такое действие пока недоступно.", command)
+        return
+    end
+    if from_human then
+        -- A new instruction supersedes social following. Keep the construction
+        -- plan and inventory available while needs temporarily interrupt work.
+        human_request_id = command.request_id
+        social_target = nil
+        social_player_name = nil
+        social_time_left = 0
+        social_return_building = false
+        social_return_exploration = true
+        building_enabled = false
+        clear_path()
+        stop_autonomous_motion()
+    else
+        human_request_id = nil
+    end
     if action ~= "rest" then rest_elapsed = nil end
     local success = false
     local result = "rejected"
     if social_target and action ~= "socialize" then
-        emit_planner_result(action, false, "human_contact_priority")
+        emit_planner_result(action, false, "human_contact_priority", command)
         return
     end
     if action == "socialize" then
@@ -1896,17 +2080,34 @@ local function apply_ai_command(command)
     elseif action == "seek_food" then
         success, result = run_registered_ai_command("anima_auto", "on")
     elseif action == "build" then
-        if building_enabled then
+        if from_human and command.resume and (build_state == "choose_site" or build_state == "gather" or build_state == "build") then
+            building_enabled = true
+            autonomy_enabled = true
+            exploration_enabled = false
+            target_food = nil
+            target_tree_apple = nil
+            exploration_target = nil
+            autonomy_elapsed = 1
+            success, result = true, "Продолжаю сохранённый план строительства."
+        elseif building_enabled then
             success, result = true, "build already active"
         else
             success, result = run_registered_ai_command("anima_build", "start")
         end
     elseif action == "rest" then
-        local ok1, msg1 = run_registered_ai_command("anima_build", "stop")
+        local ok1 = true
+        if not from_human then ok1 = run_registered_ai_command("anima_build", "stop") end
         local ok2, msg2 = run_registered_ai_command("anima_auto", "off")
         success = ok1 and ok2
         result = msg2 or msg1
         if success then rest_elapsed = rest_elapsed or 0 end
+    elseif action == "stop" then
+        building_enabled = false
+        rest_elapsed = nil
+        success, result = run_registered_ai_command("anima_auto", "off")
+        exploration_enabled = false
+        move_token = move_token + 1
+        result = "Остановилась. Жду следующей задачи."
     elseif action == "move_to" then
         local target = command.target
         if type(target) == "table" and ani_object and ani_object:get_pos() then
@@ -1940,47 +2141,38 @@ local function apply_ai_command(command)
     else
         result = "action not allowed"
     end
-    emit_planner_result(action, success, result)
+    emit_planner_result(action, success, result, command)
 end
-local function chat_requests_follow(message)
-    local text = message or ""
-    local lower = string.lower(text)
-    local patterns = {
-        "Ая", "ая", "Айа", "айа",
-        "иди ко мне", "Иди ко мне",
-        "подойди", "Подойди",
-        "сюда", "Сюда",
-        "за мной", "За мной",
-        "следуй", "Следуй",
-        "follow", "come here",
-    }
-    for _, pattern in ipairs(patterns) do
-        if string.find(text, pattern, 1, true)
-                or string.find(lower, pattern, 1, true) then
-            return true
+-- Keep explicit slash commands authoritative alongside natural-language tasks.
+for name, actions in pairs({anima_build={start="build",stop="stop"},
+        anima_auto={on="explore",off="stop"}, anima_explore={on="explore",off="stop"}}) do
+    local definition = minetest.registered_chatcommands[name]
+    local original, mapping = definition.func, actions
+    definition.func = function(player_name, param)
+        local action = mapping[(param or ""):lower()]
+        if action and not planner_dispatch then
+            social_target = nil
+            social_player_name = nil
+            social_time_left = 0
+            rest_elapsed = nil
+            if action ~= "build" then building_enabled = false end
         end
+        local ok, message = original(player_name, param)
+        if ok and action and not planner_dispatch then
+            if action == "stop" then
+                autonomy_enabled = false
+                exploration_enabled = false
+                target_food = nil
+                target_tree_apple = nil
+                clear_path()
+                stop_autonomous_motion()
+            end
+            manual_request_serial = manual_request_serial + 1
+            human_request_id = "manual:" .. manual_request_serial .. ":" .. minetest.get_gametime()
+            emit_world_event("manual_action", {action=action, name=player_name, request_id=human_request_id})
+        end
+        return ok, message
     end
-    return false
-end
-
--- A direct local call does not depend on Python/Groq. It can pause construction,
--- approach the player, and then resume the previous building goal.
-function anima_bridge_handle_chat(name, message)
-    if not chat_requests_follow(message) then return false end
-    local player = minetest.get_player_by_name(name)
-    if not player or not ani_object or not ani_object:get_pos() then
-        return false
-    end
-    local target = player:get_pos()
-    apply_ai_command({
-        action = "socialize",
-        player = name,
-        target = target,
-        duration = SOCIAL_DURATION,
-        reason = "direct_chat_call",
-    })
-    minetest.log("action", "[anima_bridge] direct player call: following " .. tostring(name))
-    return true
 end
 
 local function poll_ai_command()
@@ -2052,11 +2244,29 @@ minetest.register_globalstep(function(dtime)
         ai_command_elapsed = 0.0
         poll_ai_command()
     end
+    offspring_poll_elapsed = offspring_poll_elapsed + dtime
+    if offspring_poll_elapsed >= 1.0 then
+        offspring_poll_elapsed = 0.0
+        poll_offspring()
+    end
+    if offspring_pending then
+        offspring_pending_elapsed = offspring_pending_elapsed + dtime
+        if offspring_pending_elapsed >= 30.0 then
+            offspring_pending = false
+            offspring_pending_elapsed = 0.0
+            if offspring_requester then
+                minetest.chat_send_player(offspring_requester,
+                    "The bridge did not confirm the offspring request. Check that luanti_bridge.py is running.")
+            end
+            offspring_requester = nil
+        end
+    end
     if not ani_object or not ani_object:get_pos() then return end
     local current_safety = update_safety_state(dtime)
     if rest_elapsed ~= nil and current_safety.mode then
         rest_elapsed = nil
         autonomy_enabled = true
+        if human_request_id then emit_world_event("task_interrupted", {reason = "seeking_safety"}) end
     end
     if rest_elapsed ~= nil then
         local velocity = ani_object:get_velocity() or vector.zero()

@@ -104,9 +104,8 @@ minetest.register_on_joinplayer(function(player)
 end)
 
 minetest.register_on_chat_message(function(name, message)
-    if anima_bridge_handle_chat then
-        anima_bridge_handle_chat(name, message)
-    end
+    -- Python routes the message once. Substring-based Lua following could
+    -- override requests such as "Aya, build" or even "do not follow me".
     if minetest.write_json then
         local player = minetest.get_player_by_name(name)
         local position = player and player:get_pos() or nil
@@ -117,17 +116,7 @@ minetest.register_on_chat_message(function(name, message)
     end
 end)
 
-minetest.register_chatcommand("anima_status", {
-    description = "Показать состояние игрового тела Ani",
-    func = function(name)
-        local player = minetest.get_player_by_name(name)
-        if not player then
-            return false, "Игрок не найден."
-        end
-        local data = snapshot(player)
-        return true, "[AnimaOS] " .. status_line(data)
-    end,
-})
+-- body.lua owns /anima_status; do not replace its task/build information.
 
 minetest.register_chatcommand("anima_listen", {
     description = "Поговорить с Aya через микрофон",
@@ -140,7 +129,8 @@ minetest.register_chatcommand("anima_listen", {
         if minetest.write_json then
             minetest.log("action", "[anima_event] " .. minetest.write_json({
                 kind = "voice_request",
-                data = {name = name, seconds = seconds},
+                data = {name = name, seconds = seconds,
+                    position = minetest.get_player_by_name(name):get_pos()},
             }))
         end
         return true, "[AnimaOS] Слушаю вас."

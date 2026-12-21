@@ -65,7 +65,45 @@ source ~/.config/biorobot/groq.env  # if using Groq
 
 In the Repixture world, the `/anima_spawn` command creates Aya's body.
 
-Key commands: `/anima_auto on`, `/anima_explore on`, `/anima_build start`, `/anima_hunger`, `/anima_memory`.
+Key commands: `/anima_auto on`, `/anima_explore on`, `/anima_build start`,
+`/anima_hunger`, `/anima_memory`, `/anima_reproduce`.
+
+`/anima_reproduce` asks the running bridge to create one offspring profile with
+single-parent inheritance and bounded gene mutation. The offspring gets its own
+vault record, learning-memory file, lineage, and persistent in-world body. In this
+first stage the body is passive; independent perception, movement, and planning for
+multiple agents are not connected yet.
+
+## Natural-language game tasks
+
+Typed chat and `/anima_listen` now share a request controller. Common Russian and
+English requests are recognized locally, while unfamiliar wording can be classified
+by Groq into a fixed set of skills. No generated code or arbitrary console commands
+are executed. For example:
+
+- `Build another house` — gather wood and build a simple, verified shelter.
+- `Come here` or `Follow me` — approach once or keep following the requesting player.
+- `Find food`, `Rest`, or `Explore` — use the existing food, rest, or exploration behavior.
+- `Stop` — stop the current activity and wait for a new instruction.
+- `Resume` — resume the task stopped with `Stop`, or explore if there is no saved task.
+- `What are you doing?` — report the body's position, building stage, and safety state.
+- `Move to 3, 12, 4` — request a path to coordinates within 16 blocks of the known position.
+
+An explicit task takes priority over autonomous planning and ordinary conversation.
+Hunger and fatigue can temporarily pause work; a paused building plan and its collected
+materials are retained. The game still handles collision, water escape, and shelter safety.
+Slash commands remain authoritative and are not executed twice by the bridge.
+
+Each task command has an ID. Aya distinguishes a submitted request, game acceptance,
+and a completed outcome. A house is only reported complete after its structural checks.
+Missing acknowledgements, rejected actions, and unsuitable building sites are reported
+instead of silently claiming success. Negated commands are not turned into positive
+actions; ambiguous multi-step requests prompt clarification. Custom castles, ponds,
+new tools, and other unimplemented skills are not implied by language understanding.
+
+Task control is session-local: restarting the bridge does not automatically replay old
+instructions. Learning records, the genome, and biochemistry are preserved separately.
+Restart both the world and the bridge after updating the Python and Lua components.
 
 ## Microphone Dialogue
 
@@ -165,6 +203,14 @@ Checks performed without launching the game, audio output, or API requests:
 Lua checks utilize the system's Lua 5.3/5.2 library. They verify all plan variants
 and the adapter's operation loop within a test world; actual collisions and
 animations require separate verification within Luanti.
+
+`tests/luanti_commands/` is an optional real-engine test mod for a disposable Repixture
+world. Copy the adapter and this test mod into that world's `worldmods/`, create the
+adapter's empty `runtime/` directory from the host, disable bridge autostart, and trust
+`anima_bridge,anima_command_check` **in the test configuration only**. The test replaces
+a patch of terrain, checks follow/build/rest/resume/completion/stop, and shuts down.
+Never enable this test mod in a player world. Ordinary play only needs `anima_bridge`
+in `secure.trusted_mods`; security remains enabled.
 
 ## Movement fixes
 

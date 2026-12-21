@@ -356,10 +356,12 @@ class AnimaAgent:
     GENERATION = 0
 
     def __init__(self, name: str = "Aya", genome: Genome = None, generation: int = 0,
-                 start_background: bool = True, memory_dir: str = None):
+                 start_background: bool = True, memory_dir: str = None,
+                 lineage: dict = None):
         AnimaAgent.GENERATION = max(AnimaAgent.GENERATION, generation)
         self.name       = name
         self.generation = generation
+        self.lineage    = dict(lineage or {"parents": [], "mode": "founder"})
         self.memory_dir = memory_dir or VAULT_DIR
         self.learning   = LearningMemory(os.path.join(self.memory_dir, f"{name}_learning.json"))
         self.genome     = genome or Genome()
@@ -706,7 +708,7 @@ class AnimaAgent:
                 state["touching_player"] = bool(data.get("touching_player"))
                 state["protected"] = bool(data.get("protected"))
                 state["safety_mode"] = data.get("mode")
-            elif kind == "planner_command":
+            elif kind == "planner_command" and data.get("action") != "status":
                 state["goal"] = data.get("action")
                 state["last_action"] = data.get("result")
                 self.goal_state["active"] = data.get("action") or self.goal_state.get("active")
@@ -737,6 +739,7 @@ class AnimaAgent:
                 "current_goal": state["goal"],
                 "last_action": state["last_action"],
                 "last_event": state["last_event"],
+                "human_task": dict(state.get("human_task") or {}),
             }
         context["development"] = self.development.summary()
         return context
@@ -1108,6 +1111,17 @@ class AnimaAgent:
             reward=empathic_response * 0.1,
         )
 
+    def receive_chat(self, text: str):
+        """Apply input, biochemistry and teaching once, before intent routing."""
+        self.receive_input(text)
+        correction = re.match(r"^\s*исправь память\s*:\s*(.+?)\s*=>\s*(.+?)\s*$", text, re.IGNORECASE)
+        if correction:
+            self.learning.correct_knowledge(correction[1], correction[2])
+        memory_request = extract_memory_request(text)
+        if memory_request:
+            self.remember_knowledge(memory_request, source="человек", confidence=0.9,
+                                    topic="сообщение человека")
+
     def chat(self, text: str, on_reply=None):
         """
         Apply the message's biochemical effect (as in receive_input), then
@@ -1117,18 +1131,11 @@ class AnimaAgent:
         on_reply(str) runs in a background thread when the response is ready
         (CPU inference may take 10–60 seconds). The heartbeat is not blocked.
         """
-        self.receive_input(text)
-        correction = re.match(r"^\s*исправь память\s*:\s*(.+?)\s*=>\s*(.+?)\s*$", text, re.IGNORECASE)
-        if correction:
-            self.learning.correct_knowledge(correction[1], correction[2])
-        memory_request = extract_memory_request(text)
-        if memory_request:
-            self.remember_knowledge(
-                memory_request,
-                source="человек",
-                confidence=0.9,
-                topic="сообщение человека",
-            )
+        self.receive_chat(text)
+        self.respond_to_chat(text, on_reply)
+
+    def respond_to_chat(self, text: str, on_reply=None):
+        """Generate dialogue after input processing, without applying it twice."""
         if self._dialogue is None:
             self._dialogue = DialogueEngine(self)
         threading.Thread(
@@ -1170,6 +1177,7 @@ class AnimaAgent:
         return {
             "name":          self.name,
             "generation":    self.generation,
+            "lineage":       dict(self.lineage),
             "interactions":  self.interaction_count,
             "genome":        self.genome.genes.copy(),
             "final_blood":   self.blood.copy(),
@@ -1526,6 +1534,12 @@ class DialogueEngine:
             f"а не в абстрактном чате. Ты видишь мир через сенсоры, можешь "
             f"исследовать его и должна учитывать его состояние в ответах. "
             f"Не выдумывай увиденные блоки: используй только сенсорный контекст. "
+            f"Управление выполняет отдельный контроллер human_task. Твои слова сами по себе "
+            f"не запускают действия. Не обещай выполнение нераспознанной просьбы: попроси "
+            f"уточнить задачу. Доступны простое укрытие, еда, исследование, отдых, "
+            f"подход, следование, остановка и близкие координаты. Для других навыков "
+            f"честно скажи, что они ещё не реализованы. Статус requested/awaiting_game "
+            f"не означает принятие или выполнение; completed подтверждается событиями. "
             f"Сенсорный контекст мира: {world}. "
             f"Сохранённые знания по теме (у них всегда указан источник): "
             f"{knowledge_lines}. "
@@ -1627,6 +1641,34 @@ def breed(
     return AnimaAgent(name=child_name, genome=child_genome, generation=generation)
 
 
+def reproduce(
+    parent: AnimaAgent,
+    child_name: str,
+    mutation_rate: float = 0.1,
+    start_background: bool = False,
+) -> AnimaAgent:
+    """Create separately persisted offspring with one-parent inheritance."""
+    genes = {}
+    for key in Genome.GENE_KEYS:
+        value = parent.genome.genes[key]
+        if random.random() < mutation_rate:
+            value = float(np.clip(value + random.gauss(0, 0.05), 0.0, 1.0))
+        genes[key] = value
+    generation = parent.generation + 1
+    return AnimaAgent(
+        name=child_name,
+        genome=Genome(genes),
+        generation=generation,
+        start_background=start_background,
+        memory_dir=parent.memory_dir,
+        lineage={
+            "parents": [parent.name],
+            "mode": "asexual",
+            "mutation_rate": float(mutation_rate),
+        },
+    )
+
+
 # =============================================================================
 #  SAVE / RESTORE
 # =============================================================================
@@ -1654,6 +1696,7 @@ class GenomeEncoder:
         agent = AnimaAgent(name=data["name"], genome=genome, generation=data["generation"],
                           memory_dir=os.path.dirname(os.path.abspath(filename)), start_background=False)
         agent.interaction_count = data.get("interactions", 0)
+        agent.lineage = dict(data.get("lineage") or agent.lineage)
         agent.evolution_log     = data.get("evolution_log", ["Resurrected."])
         agent.social_state.update(data.get("social_state", {}))
         agent.blood.update({

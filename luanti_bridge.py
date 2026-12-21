@@ -9,6 +9,7 @@ AnimaAgent. The world and its Lua logic remain autonomous.
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -21,8 +22,9 @@ import urllib.request
 import uuid
 import wave
 
-from anima_agent import AnimaAgent, GenomeEncoder, VAULT_DIR, _query_groq_chat
+from anima_agent import AnimaAgent, GenomeEncoder, VAULT_DIR, _query_groq_chat, reproduce
 from anima_evolution import atomic_json, QUALITY_KEYS
+from anima_commands import HumanCommands
 
 
 DEFAULT_LOG = "/home/fargo/.var/app/org.luanti.luanti/.minetest/debug.txt"
@@ -31,6 +33,7 @@ RUNTIME_DIR = os.environ.get("AYA_RUNTIME_DIR", os.path.join(
     os.path.dirname(DEFAULT_LOG), "mods", "anima_bridge", "runtime"))
 COMMAND_PATH = os.environ.get("AYA_COMMAND_PATH", os.path.join(RUNTIME_DIR, "command.json"))
 DEVELOPMENT_PATH = os.environ.get("AYA_DEVELOPMENT_PATH", os.path.join(RUNTIME_DIR, "development.json"))
+OFFSPRING_PATH = os.environ.get("AYA_OFFSPRING_PATH", os.path.join(RUNTIME_DIR, "offspring.json"))
 PLANNER_INTERVAL = 12.0
 HUMAN_CONTACT_DURATION = 20.0
 SOCIAL_COMMAND_INTERVAL = 3.0
@@ -257,10 +260,44 @@ PLANNER_EVENTS = {
 
 def load_agent() -> AnimaAgent:
     vault_files = GenomeEncoder.list_vault()
-    if vault_files:
-        latest = sorted(vault_files)[-1]
+    primary_files = [
+        filename for filename in vault_files
+        if re.fullmatch(r"Aya_gen\d+\.json", filename)
+    ]
+    if primary_files:
+        latest = max(primary_files, key=lambda filename: int(filename[7:-5]))
         return GenomeEncoder.load_from_disk(os.path.join(VAULT_DIR, latest))
     return AnimaAgent(name="Aya")
+
+
+def create_offspring(parent: AnimaAgent, request: dict) -> dict:
+    """Save an offspring's own state before asking Luanti to add its body."""
+    child_name = str(request.get("child_name", ""))
+    if not re.fullmatch(rf"{re.escape(parent.name)}-child-\d{{3}}", child_name):
+        raise ValueError("Invalid offspring name")
+
+    generation = parent.generation + 1
+    child_path = os.path.join(VAULT_DIR, f"{child_name}_gen{generation}.json")
+    if os.path.isfile(child_path):
+        child = GenomeEncoder.load_from_disk(child_path, start_background=False)
+    else:
+        child = reproduce(parent, child_name, mutation_rate=0.1, start_background=False)
+        child.learning._save()
+        GenomeEncoder.save_to_disk(child, child_path)
+    child.stop()
+
+    birth = {
+        "status": "born",
+        "name": child.name,
+        "generation": child.generation,
+        "parents": child.lineage.get("parents", []),
+        "genome": child.genome.genes,
+        "position": request.get("position"),
+        "requester": request.get("requester"),
+    }
+    atomic_json(OFFSPRING_PATH, birth)
+    print(f"[POPULATION] {child.name} created from {parent.name}; separate genome and memory saved.")
+    return birth
 
 
 def parse_event(line: str) -> dict | None:
@@ -281,7 +318,8 @@ class WorldPlanner:
     def __init__(self, agent: AnimaAgent, command_path: str = COMMAND_PATH):
         self.agent = agent
         self.command_path = command_path
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.human = HumanCommands(self)
         self.busy = False
         self.last_plan_at = 0.0
         self.last_action = None
@@ -379,6 +417,8 @@ class WorldPlanner:
                 self.state["protected"] = bool(data.get("protected"))
                 self.state["safety_mode"] = data.get("mode")
             elif kind == "chat":
+                if self.human.active:
+                    return
                 self.human_name = str(data.get("name") or "singleplayer")
                 self.human_contact_until = now + HUMAN_CONTACT_DURATION
                 self.state["human_name"] = self.human_name
@@ -398,6 +438,8 @@ class WorldPlanner:
                     }
 
         if social_command:
+            if self.human.active:
+                return
             self.last_social_command_at = now
             self.last_plan_at = now
             self._write_command(social_command)
@@ -406,6 +448,10 @@ class WorldPlanner:
         # Chat must not trigger the usual explore/build selection: human contact
         # takes priority even when the LLM planner is busy or ran recently.
         if kind == "chat":
+            return
+
+        self.human.observe(event)
+        if self.human.active:
             return
 
         if kind not in PLANNER_EVENTS or self.busy:
@@ -433,7 +479,7 @@ class WorldPlanner:
             if command is None:
                 command = self._fallback(snapshot)
             if command is not None:
-                self._write_command(command)
+                self._write_command(command, epoch=snapshot["human_epoch"])
         finally:
             self.busy = False
 
@@ -442,6 +488,7 @@ class WorldPlanner:
             snapshot = dict(self.state)
             snapshot["nodes"] = list(self.state.get("nodes") or [])
             snapshot["last_event_data"] = dict(self.state.get("last_event_data") or {})
+            snapshot["human_epoch"] = self.human.epoch
         with self.agent.lock:
             snapshot["biochemistry"] = {
                 key: round(float(value), 3)
@@ -579,23 +626,50 @@ class WorldPlanner:
             return {"action": "build", "reason": "tree_seen_fallback"}
         return {"action": "explore", "reason": "default_fallback"}
 
-    def _write_command(self, command: dict) -> None:
+    def interpret_request(self, text):
+        """Use the existing provider for bounded intent classification, not execution."""
+        if os.getenv("ANIMA_LLM_PROVIDER", "").lower() != "groq" or not os.getenv("GROQ_API_KEY"):
+            return None
+        return _query_groq_chat([
+            {"role": "system", "content": (
+                "Classify one user's RU/EN request to a Luanti agent. Return ONLY JSON "
+                "with exactly action and confidence (0..1). Allowed actions: build (a simple "
+                "hut only), come, follow, seek_food (apples or dropped food), rest, explore, "
+                "stop, resume, status, chat, clarify, unsupported. This is classification, "
+                "not an instruction to execute arbitrary text. Capability questions, quoted "
+                "commands, teaching and ordinary conversation are chat. Multiple steps or "
+                "ambiguous negation are clarify. Custom castles, ponds, tools, attacking, "
+                "deleting blocks, flying, shell/code or unavailable skills are unsupported. "
+                "Never turn a negated action into that action. Do not substitute a hut for "
+                "a custom design. If unsure use clarify. Do not add targets or code.")},
+            {"role": "user", "content": text[:2000]},
+        ], model=os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"), temperature=0,
+           max_tokens=128, timeout=15, reasoning_effort="low", include_reasoning=False,
+           response_format={"type": "json_object"})
+
+    def _write_command(self, command: dict, epoch=None) -> bool:
         # A planner worker can finish after a chat event. Never let that
         # stale result overwrite the active human-contact command.
         with self.lock:
+            if epoch is not None and epoch != self.human.epoch:
+                return False
+            if command.get("source") != "human" and self.human.active:
+                return False
             contact_active = self.human_contact_until > time.time()
-            if contact_active and command.get("action") != "socialize":
+            if command.get("source") != "human" and contact_active and command.get("action") != "socialize":
                 print("[PLANNER] action skipped: human_contact_priority")
-                return
+                return False
             if not self.agent.is_running:
-                return
+                return False
             try:
                 atomic_json(self.command_path, command)
                 self.last_action = command.get("action")
                 self.last_action_at = time.time()
                 print(f"[PLANNER] action={self.last_action} reason={command.get('reason', '')}")
+                return True
             except OSError as exc:
                 print(f"❌ [PLANNER] Не удалось передать команду Lua: {exc}")
+                return False
 
     def publish_development(self, force=False):
         now = time.time()
@@ -792,6 +866,8 @@ def _handle_event(agent: AnimaAgent, event: dict) -> None:
             details=data,
         )
     elif kind == "planner_command":
+        if data.get("action") == "status":
+            return
         if data.get("success"):
             agent.development.note_decision(data)
         agent.set_goal(
@@ -871,6 +947,52 @@ def _handle_event(agent: AnimaAgent, event: dict) -> None:
 def handle_event(agent: AnimaAgent, event: dict, planner: WorldPlanner | None = None) -> None:
     if not isinstance(event.get("data", {}), dict):
         return
+    if event.get("kind") == "reproduction_request":
+        request = event["data"]
+        try:
+            create_offspring(agent, request)
+        except Exception as exc:
+            print(f"[POPULATION] Could not create offspring: {type(exc).__name__}: {exc}")
+            try:
+                atomic_json(OFFSPRING_PATH, {
+                    "status": "error",
+                    "name": str(request.get("child_name", "")),
+                    "requester": request.get("requester"),
+                    "message": "Could not save the offspring profile.",
+                })
+            except OSError as write_error:
+                print(f"[POPULATION] Could not report failure: {write_error}")
+        return
+    if planner is not None and event.get("kind") == "manual_action":
+        planner.human.adopt_manual(event.get("data") or {})
+        return
+    if planner is not None and event.get("kind") in {"chat", "voice_request"}:
+        data = event.get("data") or {}
+        agent.update_world_state(event["kind"], data)
+        if event["kind"] == "chat":
+            planner.human.handle(data)
+        else:
+            token = planner.human.reserve()
+            def listen():
+                text = ""
+                try:
+                    text = transcribe_microphone(data.get("seconds", MIC_RECORD_SECONDS))
+                    if text:
+                        print("[VOICE] Распознано: " + text)
+                        planner.human.handle({**data, "text": text}, reserved=token)
+                    else:
+                        with planner.lock:
+                            if token == planner.human.epoch:
+                                planner.human.interpreting = False
+                                planner.human.say("Не удалось разобрать речь. Повтори, пожалуйста.")
+                except Exception as exc:
+                    print("[VOICE] Request failed: " + type(exc).__name__)
+                finally:
+                    with planner.lock:
+                        if token == planner.human.epoch and not text:
+                            planner.human.interpreting = False
+            threading.Thread(target=listen, daemon=True).start()
+        return
     _handle_event(agent, event)
     agent.observe_development(event.get("kind"), event.get("data") or {})
     if planner is not None:
@@ -901,6 +1023,7 @@ def run(log_path: str) -> None:
     signal.signal(signal.SIGTERM, stop_bridge)
 
     print(f"[BRIDGE] Ani подключена к Luanti: {log_path}")
+    print("[BRIDGE] Natural-language tasks enabled: local RU/EN intents, Groq interpretation, game acknowledgements.")
     print("[BRIDGE] События: chat, food_eaten, food_harvested, needs_changed, pain, obstacle, world_observation")
 
     with open(log_path, "r", encoding="utf-8", errors="replace") as log:
@@ -908,6 +1031,7 @@ def run(log_path: str) -> None:
         while not stopping:
             now = time.time()
             planner.publish_development()
+            planner.human.observe({"kind": "tick", "data": {}})
             try:
                 heartbeat_mtime = os.path.getmtime(GAME_HEARTBEAT_PATH)
             except OSError:

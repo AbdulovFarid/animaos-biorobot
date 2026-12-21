@@ -114,7 +114,31 @@ for y=0,8 do
     nodes[key({x=4,y=y,z=0})]="rp_default:tree"
     nodes[key({x=4,y=y,z=2})]="rp_default:tree"
 end
-assert(commands.anima_build.func("singleplayer","start"))
+command={action="socialize",source="human",request_id="follow-1",command_id="follow-1",
+    target={x=10,y=0,z=0},player="singleplayer"}
+step()
+assert(last_event("planner_command").success)
+command={action="build",source="human",request_id="build-1",command_id="build-start"}
+step()
+assert(last_event("planner_command").success, "human build must override following")
+assert(last_event("planner_command").command_id=="build-start")
+assert(last_event("build_started").human_request_id=="build-1")
+for _=1,6 do step() end
+local _,before_pause=commands.anima_build.func("singleplayer","status")
+local boards=before_pause:match("доски: (%d+)")
+assert(tonumber(boards)>0, "must gather material before testing a pause")
+command={action="rest",source="human",request_id="build-1",command_id="rest-pause"}
+step()
+local _,paused=commands.anima_build.func("singleplayer","status")
+assert(paused:find("выключено",1,true) and paused:match("доски: (%d+)")==boards,
+    "rest must preserve the plan and collected material")
+command={action="status",source="human",command_id="status-check"}
+step()
+assert(last_event("planner_command").result:find("строительство=",1,true),
+    "init.lua must not replace the body status command")
+command={action="build",source="human",request_id="build-1",command_id="resume-build",resume=true}
+step()
+assert(last_event("planner_command").success)
 for _=1,180 do
     step()
     if last_event("build_completed") then break end
@@ -124,6 +148,7 @@ local completed=last_event("build_completed")
 assert(completed, "building did not finish")
 assert(completed.quality.interior and completed.quality.roof and completed.quality.access)
 assert(completed.development_revision==0)
+assert(completed.human_request_id=="build-1")
 assert(stored.home_site.spec.half_size==2, "home must retain its own dimensions")
 config={revision=1,body={walk_speed=1.3,jump_cooldown=1.1},
     gathering={prefer_memory=false},construction={half_size=3,wall_height=4,door="east"}}
@@ -145,6 +170,14 @@ assert(body.velocity.y==-3 and body.acceleration.y<0, "manual movement must pres
 deferred[#deferred]()
 assert(body.velocity.y==-3 and body.acceleration.y<0, "manual stop must preserve falling physics")
 assert(body.velocity.x==0 and body.velocity.z==0)
+command={action="socialize",source="human",request_id="follow-2",command_id="follow-2",
+    target={x=10,y=0,z=0},player="singleplayer"}
+step()
+command={action="stop",source="human",request_id="stop-2",command_id="stop-2"}
+step()
+assert(last_event("planner_command").success and last_event("planner_command").command_id=="stop-2")
+for _=1,90 do step() end
+assert(body.velocity.x==0 and body.velocity.z==0, "stop must remain stopped after a rest interval")
 for _,fn in ipairs(shutdown) do fn() end
 assert(not heartbeat, "shutdown must remove the heartbeat")
 assert(last_event("world_shutdown"), "shutdown must notify the host bridge")
