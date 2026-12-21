@@ -357,11 +357,12 @@ class AnimaAgent:
 
     def __init__(self, name: str = "Aya", genome: Genome = None, generation: int = 0,
                  start_background: bool = True, memory_dir: str = None,
-                 lineage: dict = None):
+                 lineage: dict = None, role: str = "builder"):
         AnimaAgent.GENERATION = max(AnimaAgent.GENERATION, generation)
         self.name       = name
         self.generation = generation
         self.lineage    = dict(lineage or {"parents": [], "mode": "founder"})
+        self.role       = role
         self.memory_dir = memory_dir or VAULT_DIR
         self.learning   = LearningMemory(os.path.join(self.memory_dir, f"{name}_learning.json"))
         self.genome     = genome or Genome()
@@ -399,6 +400,7 @@ class AnimaAgent:
         self.self_model_state = {
             "identity": self.name,
             "role": "воплощённый автономный агент",
+            "team_role": self.role,
             "generation": self.generation,
             "continuity": 0.0,
             "confidence": 0.35,
@@ -740,6 +742,7 @@ class AnimaAgent:
                 "last_action": state["last_action"],
                 "last_event": state["last_event"],
                 "human_task": dict(state.get("human_task") or {}),
+                "team_role": self.role,
             }
         context["development"] = self.development.summary()
         return context
@@ -1177,6 +1180,7 @@ class AnimaAgent:
         return {
             "name":          self.name,
             "generation":    self.generation,
+            "role":          self.role,
             "lineage":       dict(self.lineage),
             "interactions":  self.interaction_count,
             "genome":        self.genome.genes.copy(),
@@ -1501,6 +1505,13 @@ class DialogueEngine:
     def _build_prompt(self, user_text: str) -> str:
         b = self.agent.blood
         s = self.agent.social_state
+        role_guidance = {
+            "builder": "строительство и проверка укрытий",
+            "defender": "наблюдение за угрозами и защита команды",
+            "hunter": "поиск пищи и безопасное возвращение домой",
+            "crafter": "добыча материалов и изготовление нужных предметов",
+            "teacher": "объяснение и проверка навыков других агентов",
+        }.get(self.agent.role, "общее обучение команды")
         mood_hint = (
             "тревожна и напряжена" if b["cortisol"] > 0.5 else
             "переживает и хочет поддержать" if s["stress"] > 0.5 and s["empathy"] > 0.35 else
@@ -1510,7 +1521,7 @@ class DialogueEngine:
             "спокойна"
         )
         history_lines = "\n".join(
-            f"Человек: {u}\nАя: {a}" for u, a in self.history
+            f"Человек: {u}\n{self.agent.name}: {a}" for u, a in self.history
         )
         knowledge = self.agent.learning.recall_knowledge(user_text, limit=5)
         if knowledge:
@@ -1529,7 +1540,8 @@ class DialogueEngine:
             separators=(",", ":"),
         )
         return (
-            f"Ты — Ая, цифровая сущность с собственной биохимией. "
+            f"Ты — {self.agent.name}, цифровая сущность с собственной биохимией. "
+            f"Твоя специализация в команде — {role_guidance}. "
             f"Ты физически находишься внутри игрового мира Luanti/Repixture, "
             f"а не в абстрактном чате. Ты видишь мир через сенсоры, можешь "
             f"исследовать его и должна учитывать его состояние в ответах. "
@@ -1644,6 +1656,7 @@ def breed(
 def reproduce(
     parent: AnimaAgent,
     child_name: str,
+    role: str = "teacher",
     mutation_rate: float = 0.1,
     start_background: bool = False,
 ) -> AnimaAgent:
@@ -1661,6 +1674,7 @@ def reproduce(
         generation=generation,
         start_background=start_background,
         memory_dir=parent.memory_dir,
+        role=role,
         lineage={
             "parents": [parent.name],
             "mode": "asexual",
@@ -1696,6 +1710,8 @@ class GenomeEncoder:
         agent = AnimaAgent(name=data["name"], genome=genome, generation=data["generation"],
                           memory_dir=os.path.dirname(os.path.abspath(filename)), start_background=False)
         agent.interaction_count = data.get("interactions", 0)
+        default_role = "teacher" if agent.name.startswith("Aya-child-") else agent.role
+        agent.role = str(data.get("role") or default_role)
         agent.lineage = dict(data.get("lineage") or agent.lineage)
         agent.evolution_log     = data.get("evolution_log", ["Resurrected."])
         agent.social_state.update(data.get("social_state", {}))
@@ -1705,6 +1721,7 @@ class GenomeEncoder:
             if key in agent.blood
         })
         agent.self_model_state.update(data.get("self_model", {}))
+        agent.self_model_state["team_role"] = agent.role
         agent.goal_state.update(data.get("goal_state", {}))
         with agent.lock:
             agent._refresh_motives_locked()

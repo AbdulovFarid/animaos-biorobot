@@ -68,11 +68,20 @@ In the Repixture world, the `/anima_spawn` command creates Aya's body.
 Key commands: `/anima_auto on`, `/anima_explore on`, `/anima_build start`,
 `/anima_hunger`, `/anima_memory`, `/anima_reproduce`.
 
-`/anima_reproduce` asks the running bridge to create one offspring profile with
+`/anima_reproduce` asks the running bridge to create an offspring profile with
 single-parent inheritance and bounded gene mutation. The offspring gets its own
 vault record, learning-memory file, lineage, and persistent in-world body. In this
 first stage the body is passive; independent perception, movement, and planning for
 multiple agents are not connected yet.
+
+Offspring can be assigned the `builder`, `defender`, `hunter`, `crafter`, or `teacher`
+role with `/anima_reproduce <role>`. Aya starts as the builder. `/anima_team` reports
+the roster and survival-training evidence. Survival readiness requires a verified
+shelter, successful defense trials against Repixture's Walker and Mine Turtle, a hunt
+returned home with food, gathered materials and a crafted tool, and a verified skill
+transfer between agents. The readiness check does not change the world's damage setting.
+The role assignments and evidence gate are groundwork. Child bodies do not yet execute
+their roles independently.
 
 ## Natural-language game tasks
 

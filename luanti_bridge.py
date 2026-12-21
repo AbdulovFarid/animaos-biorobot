@@ -25,6 +25,7 @@ import wave
 from anima_agent import AnimaAgent, GenomeEncoder, VAULT_DIR, _query_groq_chat, reproduce
 from anima_evolution import atomic_json, QUALITY_KEYS
 from anima_commands import HumanCommands
+from survival_team import ROLE_REQUIREMENTS, SurvivalTeam
 
 
 DEFAULT_LOG = "/home/fargo/.var/app/org.luanti.luanti/.minetest/debug.txt"
@@ -34,6 +35,7 @@ RUNTIME_DIR = os.environ.get("AYA_RUNTIME_DIR", os.path.join(
 COMMAND_PATH = os.environ.get("AYA_COMMAND_PATH", os.path.join(RUNTIME_DIR, "command.json"))
 DEVELOPMENT_PATH = os.environ.get("AYA_DEVELOPMENT_PATH", os.path.join(RUNTIME_DIR, "development.json"))
 OFFSPRING_PATH = os.environ.get("AYA_OFFSPRING_PATH", os.path.join(RUNTIME_DIR, "offspring.json"))
+TEAM_STATUS_PATH = os.environ.get("AYA_TEAM_STATUS_PATH", os.path.join(RUNTIME_DIR, "team.json"))
 PLANNER_INTERVAL = 12.0
 HUMAN_CONTACT_DURATION = 20.0
 SOCIAL_COMMAND_INTERVAL = 3.0
@@ -270,26 +272,34 @@ def load_agent() -> AnimaAgent:
     return AnimaAgent(name="Aya")
 
 
-def create_offspring(parent: AnimaAgent, request: dict) -> dict:
+def create_offspring(parent: AnimaAgent, request: dict, team: SurvivalTeam | None = None) -> dict:
     """Save an offspring's own state before asking Luanti to add its body."""
     child_name = str(request.get("child_name", ""))
     if not re.fullmatch(rf"{re.escape(parent.name)}-child-\d{{3}}", child_name):
         raise ValueError("Invalid offspring name")
+    role = str(request.get("role", "teacher"))
+    if role not in ROLE_REQUIREMENTS:
+        raise ValueError("Invalid survival role")
 
     generation = parent.generation + 1
     child_path = os.path.join(VAULT_DIR, f"{child_name}_gen{generation}.json")
     if os.path.isfile(child_path):
         child = GenomeEncoder.load_from_disk(child_path, start_background=False)
     else:
-        child = reproduce(parent, child_name, mutation_rate=0.1, start_background=False)
+        child = reproduce(parent, child_name, role=role, mutation_rate=0.1, start_background=False)
         child.learning._save()
-        GenomeEncoder.save_to_disk(child, child_path)
+    child.role = role
+    GenomeEncoder.save_to_disk(child, child_path)
     child.stop()
+    if team is not None:
+        team.register(child.name, child.role, child.generation)
+        team.publish(TEAM_STATUS_PATH)
 
     birth = {
         "status": "born",
         "name": child.name,
         "generation": child.generation,
+        "role": child.role,
         "parents": child.lineage.get("parents", []),
         "genome": child.genome.genes,
         "position": request.get("position"),
@@ -298,6 +308,26 @@ def create_offspring(parent: AnimaAgent, request: dict) -> dict:
     atomic_json(OFFSPRING_PATH, birth)
     print(f"[POPULATION] {child.name} created from {parent.name}; separate genome and memory saved.")
     return birth
+
+
+def register_saved_population(team: SurvivalTeam, vault_dir: str = VAULT_DIR) -> None:
+    """Restore role assignments from persisted agent profiles without starting brains."""
+    try:
+        filenames = os.listdir(vault_dir)
+    except OSError:
+        return
+    for filename in filenames:
+        if not re.fullmatch(r"Aya-child-\d{3}_gen\d+\.json", filename):
+            continue
+        try:
+            with open(os.path.join(vault_dir, filename), "r", encoding="utf-8") as handle:
+                profile = json.load(handle)
+            name = str(profile.get("name", ""))
+            role = str(profile.get("role") or "teacher")
+            if name and role in ROLE_REQUIREMENTS:
+                team.register(name, role, profile.get("generation", 1))
+        except (OSError, json.JSONDecodeError, AttributeError):
+            continue
 
 
 def parse_event(line: str) -> dict | None:
@@ -944,13 +974,18 @@ def _handle_event(agent: AnimaAgent, event: dict) -> None:
             )
 
 
-def handle_event(agent: AnimaAgent, event: dict, planner: WorldPlanner | None = None) -> None:
+def handle_event(
+    agent: AnimaAgent,
+    event: dict,
+    planner: WorldPlanner | None = None,
+    team: SurvivalTeam | None = None,
+) -> None:
     if not isinstance(event.get("data", {}), dict):
         return
     if event.get("kind") == "reproduction_request":
         request = event["data"]
         try:
-            create_offspring(agent, request)
+            create_offspring(agent, request, team)
         except Exception as exc:
             print(f"[POPULATION] Could not create offspring: {type(exc).__name__}: {exc}")
             try:
@@ -963,6 +998,19 @@ def handle_event(agent: AnimaAgent, event: dict, planner: WorldPlanner | None = 
             except OSError as write_error:
                 print(f"[POPULATION] Could not report failure: {write_error}")
         return
+    if event.get("kind") == "agent_spawned" and team is not None:
+        data = event["data"]
+        role = data.get("role")
+        name = str(data.get("agent_name", ""))
+        if name and role in ROLE_REQUIREMENTS:
+            team.register(name, role, data.get("generation", 1))
+            team.publish(TEAM_STATUS_PATH)
+        return
+    if team is not None:
+        actor_name = str((event.get("data") or {}).get("agent_name") or agent.name)
+        actor_role = team.role_for(actor_name) or agent.role
+        if team.observe(actor_name, actor_role, event):
+            team.publish(TEAM_STATUS_PATH)
     if planner is not None and event.get("kind") == "manual_action":
         planner.human.adopt_manual(event.get("data") or {})
         return
@@ -1003,6 +1051,10 @@ def handle_event(agent: AnimaAgent, event: dict, planner: WorldPlanner | None = 
 def run(log_path: str) -> None:
     agent = load_agent()
     planner = WorldPlanner(agent)
+    team = SurvivalTeam(os.path.join(VAULT_DIR, "survival_team.json"))
+    team.register(agent.name, agent.role, agent.generation)
+    register_saved_population(team)
+    team.publish(TEAM_STATUS_PATH)
     planner.publish_development(force=True)
     stopping = False
     bridge_started_at = time.time()
@@ -1063,7 +1115,7 @@ def run(log_path: str) -> None:
                     print("[BRIDGE] Luanti закрывается; мост завершает работу.")
                     stopping = True
                     break
-                handle_event(agent, event, planner)
+                handle_event(agent, event, planner, team)
 
     agent.stop()
     GenomeEncoder.save_to_disk(agent)

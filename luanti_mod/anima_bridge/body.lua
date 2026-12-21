@@ -139,6 +139,7 @@ local RUNTIME_DIR = minetest.get_modpath(modname) .. "/runtime"
 local AI_COMMAND_PATH = RUNTIME_DIR .. "/command.json"
 local DEVELOPMENT_PATH = RUNTIME_DIR .. "/development.json"
 local OFFSPRING_PATH = RUNTIME_DIR .. "/offspring.json"
+local TEAM_STATUS_PATH = RUNTIME_DIR .. "/team.json"
 local development_poll_elapsed = 0
 local ai_command_elapsed = 0.0
 local offspring_poll_elapsed = 0.0
@@ -150,6 +151,22 @@ local directions = {
     south = {x = 0, y = 0, z = 1},
     east = {x = 1, y = 0, z = 0},
     west = {x = -1, y = 0, z = 0},
+}
+local survival_role_labels = {
+    builder = "строитель",
+    defender = "защитник",
+    hunter = "охотник",
+    crafter = "сбор и крафт",
+    teacher = "учитель",
+}
+local survival_proof_labels = {
+    verified_shelter = "проверенный дом",
+    walker_defended = "защита от Walker",
+    mine_turtle_defended = "защита от Mine Turtle",
+    food_returned_home = "добыча еды и возвращение домой",
+    materials_gathered = "сбор материалов",
+    tool_crafted = "создание инструмента",
+    skill_transfer_verified = "передача навыка",
 }
 local function is_walkable(pos)
     local node = minetest.get_node_or_nil(pos)
@@ -1626,13 +1643,20 @@ minetest.register_entity(modname .. ":offspring", {
             self.agent_name = saved.name
             self.generation = saved.generation
             self.parents = saved.parents or {}
+            self.role = saved.role or "teacher"
         end
         self.object:set_acceleration({x = 0, y = JUMP_GRAVITY, z = 0})
         self.object:set_animation({x = 0, y = 79}, 33, 0, true)
         if self.agent_name then
             self.object:set_nametag_attributes({
-                text = self.agent_name .. " | Gen " .. tostring(self.generation or 1),
+                text = self.agent_name .. " | " .. (survival_role_labels[self.role] or "ученик")
+                    .. " | Gen " .. tostring(self.generation or 1),
                 color = "#f2b5d4",
+            })
+            emit_world_event("agent_spawned", {
+                agent_name = self.agent_name,
+                role = self.role or "teacher",
+                generation = self.generation or 1,
             })
         end
     end,
@@ -1641,6 +1665,7 @@ minetest.register_entity(modname .. ":offspring", {
             name = self.agent_name,
             generation = self.generation,
             parents = self.parents or {},
+            role = self.role,
         })
     end,
 })
@@ -1685,6 +1710,7 @@ local function poll_offspring()
             name = name,
             generation = birth.generation,
             parents = birth.parents or {},
+            role = birth.role,
         }))
         if not child then
             offspring_pending = false
@@ -1745,7 +1771,8 @@ minetest.register_chatcommand("anima_spawn", {
 })
 minetest.register_chatcommand("anima_reproduce", {
     description = "Create an offspring with an inherited genome",
-    func = function(name)
+    params = "[builder|defender|hunter|crafter|teacher]",
+    func = function(name, param)
         if not ani_object or not ani_object:get_pos() then
             return false, "Spawn Aya first with /anima_spawn."
         end
@@ -1754,6 +1781,10 @@ minetest.register_chatcommand("anima_reproduce", {
         end
         local sequence = storage:get_int("offspring_counter") + 1
         if sequence > 999 then return false, "This world has reached its offspring limit." end
+        local role = (param or "teacher"):lower()
+        if not survival_role_labels[role] then
+            return false, "Choose builder, defender, hunter, crafter, or teacher."
+        end
         local child_name = string.format("Aya-child-%03d", sequence)
         offspring_pending = true
         offspring_pending_elapsed = 0.0
@@ -1762,9 +1793,50 @@ minetest.register_chatcommand("anima_reproduce", {
             child_name = child_name,
             requester = name,
             position = ani_object:get_pos(),
+            role = role,
             mode = "asexual_inheritance",
         })
         return true, "Request accepted. The bridge will create and save a separate inherited genome."
+    end,
+})
+minetest.register_chatcommand("anima_team", {
+    description = "Show survival roles and verified training",
+    func = function()
+        if not command_io or not command_io.open then
+            return false, "Командный статус недоступен без доверенного файлового моста."
+        end
+        local handle = command_io.open(TEAM_STATUS_PATH, "r")
+        if not handle then return false, "Статус команды ещё не опубликован мостом." end
+        local payload = handle:read(65537)
+        handle:close()
+        if not payload or #payload > 65536 then return false, "Файл статуса команды повреждён." end
+        local ok, status = pcall(minetest.parse_json, payload)
+        if not ok or type(status) ~= "table" or type(status.roles) ~= "table" then
+            return false, "Не удалось прочитать статус команды."
+        end
+        local order = {"builder", "defender", "hunter", "crafter", "teacher"}
+        local lines = {}
+        for _, role in ipairs(order) do
+            local entry = status.roles[role] or {}
+            local names = entry.members or {}
+            local label = survival_role_labels[role]
+            local owner = #names > 0 and table.concat(names, ", ") or "нет агента"
+            local training
+            if entry.complete then
+                training = "навык подтверждён"
+            else
+                local missing = {}
+                for _, proof in ipairs(entry.missing or {}) do
+                    table.insert(missing, survival_proof_labels[proof] or proof)
+                end
+                training = "нужно обучение: " .. table.concat(missing, ", ")
+            end
+            table.insert(lines, label .. ": " .. owner .. " — " .. training)
+        end
+        local ready = status.ready and "готова" or "пока не готова"
+        return true, string.format("Подготовка к выживанию %s (%d/%d ролей). %s",
+            ready, tonumber(status.complete_roles) or 0, tonumber(status.required_roles) or #order,
+            table.concat(lines, " | "))
     end,
 })
 minetest.register_chatcommand("anima_build", {

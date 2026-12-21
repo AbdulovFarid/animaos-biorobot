@@ -29,6 +29,7 @@ minetest = {
         get_string=function(_,k) return stored[k] or "" end,
         set_string=function(_,k,v) stored[k]=v end,
         set_int=function(_,k,v) stored[k]=tostring(v) end,
+        get_int=function(_,k) return tonumber(stored[k]) or 0 end,
     } end,
     serialize=function(v) return v end,
     deserialize=function(v) return type(v)=="table" and v or nil end,
@@ -108,6 +109,14 @@ dofile(MOD_PATH.."/init.lua")
 for _,fn in ipairs(deferred) do fn() end
 assert(heartbeat, "init.lua must write the heartbeat via trusted I/O")
 assert(commands.anima_spawn.func("singleplayer"))
+assert(not commands.anima_reproduce.func("singleplayer", "unknown"),
+    "offspring role must be validated")
+assert(commands.anima_reproduce.func("singleplayer", "defender"))
+local birth_request=last_event("reproduction_request")
+assert(birth_request.role=="defender" and birth_request.child_name=="Aya-child-001",
+    "offspring request must carry its selected survival role")
+assert(not commands.anima_reproduce.func("singleplayer", "hunter"),
+    "only one offspring request may be pending")
 for _=1,8 do step() end
 assert(last_event("development_applied").revision==0)
 for y=0,8 do
